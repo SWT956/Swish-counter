@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Hoop Tracker</title>
+<style>
+:root{color-scheme:dark;--bg:#101318;--panel:#1b2029;--muted:#aab3c2;--accent:#ff8a24;--green:#43d18a;--red:#ff626b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f6f7f9;font:16px system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:850px;margin:auto;padding:18px 14px 40px}
+h1{font-size:25px;margin:4px 0 2px}p{color:var(--muted);margin:4px 0 14px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin:14px 0}
+.stat{background:var(--panel);border-radius:14px;padding:13px;text-align:center}
+.stat strong{display:block;font-size:32px;line-height:1.2}.stat span{font-size:12px;color:var(--muted);letter-spacing:.07em}
+#makes{color:var(--green)}#misses{color:var(--red)}#pct{color:var(--accent)}
+.camera{position:relative;background:#050608;border-radius:16px;overflow:hidden;aspect-ratio:4/3;max-height:62vh}
+video,canvas{position:absolute;width:100%;height:100%;inset:0;object-fit:contain}
+canvas{touch-action:manipulation}
+.controls{display:flex;flex-wrap:wrap;gap:9px;margin:12px 0}
+button{border:0;border-radius:11px;padding:12px 15px;font-weight:700;font-size:14px;background:#303846;color:white}
+button.primary{background:var(--accent);color:#17120d}button:disabled{opacity:.4}
+.status{background:var(--panel);border-radius:12px;padding:12px;color:#dce2eb;font-size:14px;min-height:44px}
+.help{font-size:13px;line-height:1.5;margin-top:12px}
+.note{border-left:3px solid var(--accent);padding-left:10px}
+@media(max-width:480px){main{padding:14px 10px}.stat{padding:10px 4px}.stat strong{font-size:27px}}
+</style>
+</head>
+<body>
+<main>
+  <h1>🏀 Hoop Tracker</h1>
+  <p>Camera-based shot counting prototype</p>
+  <section class="stats" aria-live="polite">
+    <div class="stat"><strong id="makes">0</strong><span>MAKES</span></div>
+    <div class="stat"><strong id="misses">0</strong><span>MISSES</span></div>
+    <div class="stat"><strong id="pct">—</strong><span>FG %</span></div>
+  </section>
+  <div class="camera">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+  <div class="controls">
+    <button class="primary" id="cameraBtn">Start camera</button>
+    <button id="calBtn" disabled>Calibrate rim</button>
+    <button id="trackBtn" disabled>Start tracking</button>
+    <button id="resetBtn">Reset score</button>
+  </div>
+  <div class="status" id="status">Start the camera. Set your phone down so the hoop and the ball's flight are clearly visible.</div>
+  <div class="help">
+    <p><b>Setup:</b> Use a steady, side-on or slightly angled view. Tap <b>Calibrate rim</b>, then tap the left and right inside edges of the hoop opening on the video. Tap <b>Start tracking</b> and take shots.</p>
+    <p class="note"><b>Accuracy note:</b> This is an experimental browser prototype, not a validated referee-grade system. It detects orange-colored moving objects and estimates whether their path crosses the calibrated rim line. Lighting, camera angle, background colors, occlusion, and ball visibility can cause missed or incorrect counts. Check the score manually during testing.</p>
+  </div>
+</main>
+<script async src="https://docs.opencv.org/4.x/opencv.js"></script>
+<script>
+const video=document.getElementById('video'), canvas=document.getElementById('overlay');
+const ctx=canvas.getContext('2d'), statusEl=document.getElementById('status');
+const cameraBtn=document.getElementById('cameraBtn'),calBtn=document.getElementById('calBtn'),trackBtn=document.getElementById('trackBtn'),resetBtn=document.getElementById('resetBtn');
+let stream=null, running=false, calibrating=false, rimPoints=[], rimY=null, leftX=null,rightX=null;
+let makes=0,misses=0,lastPoint=null,prevPoint=null,lastShotAt=0,animationId=null,cvReady=false;
+let src=null,hsv=null,mask=null,matOut=null,kernel=null;
+const setStatus=s=>statusEl.textContent=s;
+function score(){
+ document.getElementById('makes').textContent=makes;
+ document.getElementById('misses').textContent=misses;
+ const total=makes+misses;
+ document.getElementById('pct').textContent=total?Math.round(makes/total*100)+'%':'—';
+}
+function resizeCanvas(){
+ const r=video.getBoundingClientRect(); if(!r.width||!r.height)return;
+ const w=video.videoWidth||640,h=video.videoHeight||480;
+ canvas.width=w;canvas.height=h;
+}
+function drawGuide(){
+ ctx.clearRect(0,0,canvas.width,canvas.height);
+ if(rimPoints.length){
+   ctx.fillStyle='#ffb14d';ctx.strokeStyle='#ffb14d';ctx.lineWidth=Math.max(2,canvas.width/320);
+   rimPoints.forEach(p=>{ctx.beginPath();ctx.arc(p.x,p.y,7,0,Math.PI*2);ctx.fill()});
+   if(rimPoints.length===2){
+     ctx.beginPath();ctx.moveTo(leftX,rimY);ctx.lineTo(rightX,rimY);ctx.stroke();
+     ctx.fillStyle='rgba(255,177,77,.13)';
+     ctx.fillRect(leftX,rimY-10,rightX-leftX,20);
+   }
+ }
+ if(lastPoint){ctx.fillStyle='#45e0a0';ctx.beginPath();ctx.arc(lastPoint.x,lastPoint.y,9,0,Math.PI*2);ctx.fill()}
+}
+function mapTap(e){
+ const rect=canvas.getBoundingClientRect();
+ return {x:(e.clientX-rect.left)*canvas.width/rect.width,y:(e.clientY-rect.top)*canvas.height/rect.height};
+}
+canvas.addEventListener('click',e=>{
+ if(!calibrating)return;
+ const p=mapTap(e);rimPoints.push(p);
+ if(rimPoints.length===2){
+   rimPoints.sort((a,b)=>a.x-b.x);leftX=rimPoints[0].x;rightX=rimPoints[1].x;
+   rimY=(rimPoints[0].y+rimPoints[1].y)/2;calibrating=false;
+   trackBtn.disabled=false;calBtn.textContent='Recalibrate rim';
+   setStatus('Rim calibrated. Make sure both points mark the inside edges of the hoop opening, then start tracking.');
+ }
+ drawGuide();
+});
+function initCv(){
+ if(!window.cv||!cv.Mat)return false;
+ try{
+  src=new cv.Mat(video.videoHeight,video.videoWidth,cv.CV_8UC4);
+  hsv=new cv.Mat();mask=new cv.Mat();matOut=new cv.Mat();
+  kernel=cv.Mat.ones(3,3,cv.CV_8U);cvReady=true;return true;
+ }catch(e){return false}
+}
+cameraBtn.addEventListener('click',async()=>{
+ try{
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false});
+  video.srcObject=stream;await video.play();document.querySelector('.camera').style.aspectRatio=video.videoWidth+'/'+video.videoHeight;resizeCanvas();
+  cameraBtn.disabled=true;calBtn.disabled=false;
+  setStatus('Camera ready. Wait for the computer-vision library to load, then calibrate the rim.');
+  const waitCv=()=>{if(window.cv&&cv.Mat){cv.onRuntimeInitialized=()=>{initCv();setStatus('Camera and vision system ready. Calibrate the rim.');};if(cv.Mat){if(initCv())setStatus('Camera and vision system ready. Calibrate the rim.');}}else setTimeout(waitCv,500)};
+  waitCv();
+ }catch(err){setStatus('Could not start camera: '+err.message+'. Allow camera access and open this page over HTTPS.')}
+});
+calBtn.addEventListener('click',()=>{
+ if(!video.videoWidth){setStatus('Start the camera first.');return}
+ calibrating=true;rimPoints=[];leftX=rightX=rimY=null;trackBtn.disabled=true;running=false;
+ setStatus('Tap the left inside edge of the rim, then the right inside edge. Use the video image itself.');
+ drawGuide();
+});
+trackBtn.addEventListener('click',()=>{
+ if(!cvReady){setStatus('The vision library is still loading. Wait a moment and try again.');return}
+ if(!rimY){setStatus('Calibrate the rim first.');return}
+ running=!running;trackBtn.textContent=running?'Stop tracking':'Start tracking';
+ if(running){lastPoint=null;prevPoint=null;processFrame();setStatus('Tracking. Keep the camera still and keep the ball visible.')}
+ else{cancelAnimationFrame(animationId);setStatus('Tracking paused.')}
+});
+resetBtn.addEventListener('click',()=>{makes=0;misses=0;lastPoint=null;prevPoint=null;score();setStatus('Score reset.')});
+function processFrame(){
+ if(!running)return;
+ try{
+  if(src.rows!==video.videoHeight||src.cols!==video.videoWidth){
+   src.delete();hsv.delete();mask.delete();matOut.delete();
+   src=new cv.Mat(video.videoHeight,video.videoWidth,cv.CV_8UC4);hsv=new cv.Mat();mask=new cv.Mat();matOut=new cv.Mat();
+   resizeCanvas();
+  }
+  let frame=cv.imread(video);
+  cv.cvtColor(frame,hsv,cv.COLOR_RGBA2RGB);
+  cv.cvtColor(hsv,hsv,cv.COLOR_RGB2HSV);
+  const low=new cv.Mat(hsv.rows,hsv.cols,hsv.type(),[5,105,65,0]);
+  const high=new cv.Mat(hsv.rows,hsv.cols,hsv.type(),[27,255,255,255]);
+  cv.inRange(hsv,low,high,mask);low.delete();high.delete();
+  cv.morphologyEx(mask,mask,cv.MORPH_OPEN,kernel);
+  let contours=new cv.MatVector(),hierarchy=new cv.Mat();
+  cv.findContours(mask,contours,hierarchy,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE);
+  let best=null,bestArea=0;
+  for(let i=0;i<contours.size();i++){
+   const c=contours.get(i),area=cv.contourArea(c),per=cv.arcLength(c,true);
+   if(area>100&&area<canvas.width*canvas.height*.035&&per>0){
+    const circularity=4*Math.PI*area/(per*per);
+    if(circularity>.48&&area>bestArea){const m=cv.moments(c);if(m.m00){best={x:m.m10/m.m00,y:m.m01/m.m00};bestArea=area;}}
+   }
+   c.delete();
+  }
+  contours.delete();hierarchy.delete();frame.delete();
+  if(best){
+   prevPoint=lastPoint;lastPoint=best;
+   if(prevPoint&&Date.now()-lastShotAt>1300){
+    const crossed=prevPoint.y<rimY&&best.y>=rimY&&best.y-prevPoint.y<canvas.height*.22;
+    const nearHoop=best.x>leftX-(rightX-leftX)*.65&&best.x<rightX+(rightX-leftX)*.65;
+    if(crossed&&nearHoop){
+      const inside=best.x>leftX+(rightX-leftX)*.06&&best.x<rightX-(rightX-leftX)*.06;
+      if(inside)makes++;else misses++;
+      score();lastShotAt=Date.now();lastPoint=null;prevPoint=null;
+      setStatus(inside?'Detected a likely make.':'Detected a likely miss.');
+    }
+   }
+  }else{
+   // Keep a short track gap tolerant; clear it after a longer disappearance.
+   if(lastPoint&&Date.now()-lastShotAt>1800){prevPoint=null;lastPoint=null}
+  }
+  drawGuide();
+ }catch(err){setStatus('Detection paused: '+err.message);running=false;trackBtn.textContent='Start tracking'}
+ animationId=requestAnimationFrame(processFrame);
+}
+window.addEventListener('resize',()=>{if(video.videoWidth)resizeCanvas();drawGuide()});
+</script>
+</body>
+</html>
