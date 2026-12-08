@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><style>body{margin:0}[hidden]{display:none!important}</style></head><body>
+<title>Swish Counter</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* Layout: scoreboard, camera stage, controls, shot strip. Single dark "gym scoreboard" look. */
+:root{--bg:#14181f;--panel:#1e242e;--line:#343d4b;--fg:#f2f0ea;--dim:#9aa5b5;--ball:#ff7a1a;--make:#46d37a;--miss:#ff5964;color-scheme:dark}
+body{background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}
+main{max-width:760px;margin:0 auto;padding-block:16px 32px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+h1{margin:0;font-size:20px;text-transform:uppercase;letter-spacing:.08em;color:var(--ball)}
+.score{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));background:var(--panel);border:1px solid var(--line);border-radius:6px;text-align:center;padding:10px 0}
+.score b{display:block;font:700 clamp(26px,8vw,42px)/1.1 ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums}
+.score span{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em}
+#stage{position:relative;margin:0 auto;width:100%;aspect-ratio:4/3;background:#000;border-radius:6px;overflow:hidden}
+video,#overlay{position:absolute;inset:0;width:100%;height:100%}
+#overlay{touch-action:manipulation;cursor:crosshair}
+#hint{position:absolute;left:8px;right:8px;bottom:8px;background:rgba(0,0,0,.75);padding:8px 10px;border-radius:4px;text-align:center;pointer-events:none}
+#flash{position:absolute;inset:0;display:grid;place-items:center;font:800 clamp(40px,14vw,90px) system-ui;text-shadow:0 3px 12px #000;pointer-events:none}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+button,.file{flex:1 1 120px;min-height:44px;border:1px solid var(--line);background:var(--panel);color:var(--fg);border-radius:6px;font:600 14px system-ui;cursor:pointer;display:grid;place-items:center;padding:6px 10px}
+button.primary{background:var(--ball);border-color:var(--ball);color:#1a0d00}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,.file:focus-within,input:focus-visible{outline:2px solid var(--ball);outline-offset:2px}
+.file input{position:absolute;opacity:0;width:1px;height:1px}
+label.slider{display:flex;gap:10px;align-items:center;color:var(--dim)}
+label.slider input{flex:1;min-width:0;accent-color:var(--ball)}
+#history{display:flex;flex-wrap:wrap;gap:5px;min-height:22px;color:var(--dim)}
+#history i{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;font:700 12px system-ui;font-style:normal;color:#10141a;background:var(--make)}
+#history i.x{background:var(--miss)}
+ol{margin:0;padding-left:20px;color:var(--dim)}
+</style>
+<main>
+  <h1>Swish Counter</h1>
+  <section class="score" aria-live="polite">
+    <div><b id="makes" style="color:var(--make)">0</b><span>Makes</span></div>
+    <div><b id="misses" style="color:var(--miss)">0</b><span>Misses</span></div>
+    <div><b id="pct">–</b><span>Shooting %</span></div>
+    <div><b id="streak">0</b><span id="best">Streak · best 0</span></div>
+  </section>
+  <div class="row">
+    <button class="primary" id="camBtn">Start camera</button>
+    <label class="file">Use a video<input type="file" id="file" accept="video/*"></label>
+    <button id="flip" disabled>Flip camera</button>
+  </div>
+  <div id="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay" width="640" height="480"></canvas>
+    <div id="flash"></div>
+    <div id="hint">Start the camera or choose a video of your shots.</div>
+  </div>
+  <div class="row">
+    <button id="setRim" disabled>Set rim</button>
+    <button id="setBall" disabled>Set ball color</button>
+    <button id="replay" hidden>Play / pause</button>
+  </div>
+  <label class="slider">Color match <input type="range" id="tol" min="20" max="110" value="55"></label>
+  <div class="row">
+    <button id="addMake">+ Make</button>
+    <button id="addMiss">+ Miss</button>
+    <button id="undo">Undo last</button>
+    <button id="reset">New session</button>
+  </div>
+  <div id="history"></div>
+  <ol>
+    <li>Prop the phone so it can't move, off to the side, with the whole hoop and plenty of space above it in view.</li>
+    <li>Tap <b>Set rim</b>, then tap the left edge and the right edge of the rim.</li>
+    <li>Tap <b>Set ball color</b>, then tap the ball. A white ring shows when it is being tracked.</li>
+    <li>Shoot. Fix any wrong call with Undo and the + buttons.</li>
+  </ol>
+</main>
+<script>
+// Shot logic: pure, fed one ball position (or null) per frame. t in seconds.
+function createJudge(){
+  let st='idle',prev=null,since=0,until=0;
+  const reset=()=>{st='idle';prev=null};
+  function step(ball,rim,t){
+    const w=rim.right-rim.left,cx=(rim.left+rim.right)/2;
+    const done=r=>{reset();until=t+0.8;return r};
+    if(t<until)return null;
+    if(st==='net'){
+      if(ball){
+        if(ball.y<rim.y){st='armed';prev={...ball,t};return null}
+        if(Math.abs(ball.x-cx)>w*0.9)return done('miss');
+        if(ball.y>rim.y+w*0.7)return done('make');
+      }
+      return t-since>0.6?done('make'):null;
+    }
+    if(st==='armed'&&t-prev.t>1.2)reset();
+    if(!ball)return null;
+    if(ball.y<rim.y){
+      if(Math.abs(ball.x-cx)<w*2.5){st='armed';prev={...ball,t}} else reset();
+      return null;
+    }
+    if(st!=='armed')return null;
+    const f=(rim.y-prev.y)/(ball.y-prev.y||1),x=prev.x+(ball.x-prev.x)*f;
+    if(x>rim.left&&x<rim.right){st='net';since=t;return null}
+    return Math.abs(x-cx)<w*2.5?done('miss'):done(null);
+  }
+  return {step,reset};
+}
+
+const $=id=>document.getElementById(id);
+const video=$('video'),overlay=$('overlay'),ctx=overlay.getContext('2d');
+const work=document.createElement('canvas'),wctx=work.getContext('2d',{willReadFrequently:true});
+const judge=createJudge();
+let shots=[],rim=null,color=null,mode=null,points=[],ball=null,trail=[],bg=null,frame=null,stream=null,facing='environment',fileUrl=null,lastTime=-1,lock=null;
+try{const s=JSON.parse(localStorage.getItem('shots'));if(Array.isArray(s))shots=s}catch(e){}
+
+function render(){
+  const m=shots.filter(Boolean).length,n=shots.length;
+  let cur=0,best=0;for(const s of shots){cur=s?cur+1:0;best=Math.max(best,cur)}
+  $('makes').textContent=m;$('misses').textContent=n-m;
+  $('pct').textContent=n?Math.round(100*m/n)+'%':'–';
+  $('streak').textContent=cur;$('best').textContent='Streak · best '+best;
+  $('history').replaceChildren(...(n?shots.map(s=>{const i=document.createElement('i');i.textContent=s?'✓':'✕';if(!s)i.className='x';return i}):[document.createTextNode('No shots yet.')]));
+  try{localStorage.setItem('shots',JSON.stringify(shots))}catch(e){}
+}
+let flashTimer;
+function record(made){
+  shots.push(made);render();
+  $('flash').textContent=made?'MAKE':'MISS';$('flash').style.color=made?'var(--make)':'var(--miss)';
+  clearTimeout(flashTimer);flashTimer=setTimeout(()=>$('flash').textContent='',900);
+}
+const hint=t=>{$('hint').textContent=t;$('hint').hidden=!t};
+function status(){
+  if(!video.videoWidth)return;
+  hint(mode==='rim'?(points.length?'Now tap the RIGHT edge of the rim.':'Tap the LEFT edge of the rim.'):mode==='ball'?'Tap the middle of the ball.':!rim?'Tap “Set rim”.':!color?'Tap “Set ball color”.':'');
+}
+function stopSource(){
+  if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}
+  video.pause();video.srcObject=null;video.removeAttribute('src');video.load();
+  if(fileUrl){URL.revokeObjectURL(fileUrl);fileUrl=null}
+  rim=null;ball=null;bg=null;frame=null;mode=null;points=[];trail=[];judge.reset();lastTime=-1;
+  ['setRim','setBall','flip'].forEach(i=>$(i).disabled=true);$('replay').hidden=true;
+}
+async function startCamera(){
+  stopSource();hint('Starting camera…');
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280}},audio:false});
+    video.srcObject=stream;await video.play();$('flip').disabled=false;
+    try{lock=await navigator.wakeLock.request('screen')}catch(e){}
+  }catch(e){
+    hint('The camera could not start here. Allow camera access, or open the downloaded file from your own https website. “Use a video” works too.');
+  }
+}
+$('camBtn').onclick=startCamera;
+$('flip').onclick=()=>{facing=facing==='environment'?'user':'environment';startCamera()};
+$('file').onchange=e=>{
+  const f=e.target.files[0];if(!f)return;
+  stopSource();fileUrl=URL.createObjectURL(f);video.src=fileUrl;$('replay').hidden=false;
+  e.target.value='';
+};
+video.onerror=()=>{if(fileUrl)hint('This video format could not be played. Try an MP4.')};
+video.onloadeddata=()=>{
+  const vw=video.videoWidth,vh=video.videoHeight;
+  overlay.width=vw;overlay.height=vh;work.width=320;work.height=Math.round(320*vh/vw);
+  $('stage').style.aspectRatio=vw+'/'+vh;$('stage').style.maxWidth=`calc(70vh * ${vw/vh})`;
+  $('setRim').disabled=$('setBall').disabled=false;status();
+};
+// A video file stays paused during setup, so the first frame can be tapped.
+$('replay').onclick=()=>{
+  if(!video.paused)return video.pause();
+  if(video.ended){video.currentTime=0;bg=null;judge.reset()}
+  video.play();
+};
+$('setRim').onclick=()=>{mode='rim';points=[];rim=null;judge.reset();status()};
+$('setBall').onclick=()=>{mode='ball';video.pause();status();if(stream)video.play()};
+overlay.onclick=e=>{
+  if(!mode||!frame)return;
+  const r=overlay.getBoundingClientRect(),x=(e.clientX-r.left)/r.width*work.width,y=(e.clientY-r.top)/r.height*work.height;
+  if(mode==='rim'){
+    points.push({x,y});
+    if(points.length===2){
+      const [a,b]=points;
+      if(Math.abs(a.x-b.x)<6){points=[];hint('Those taps were too close. Tap the LEFT edge of the rim again.');return}
+      rim={left:Math.min(a.x,b.x),right:Math.max(a.x,b.x),y:(a.y+b.y)/2};mode=null;points=[];judge.reset();
+    }
+  }else{
+    let R=0,G=0,B=0,n=0;
+    for(let dy=-2;dy<=2;dy++)for(let dx=-2;dx<=2;dx++){
+      const px=Math.round(x)+dx,py=Math.round(y)+dy;
+      if(px<0||py<0||px>=work.width||py>=work.height)continue;
+      const i=(py*work.width+px)*4;R+=frame[i];G+=frame[i+1];B+=frame[i+2];n++;
+    }
+    if(!n)return;
+    color=[R/n,G/n,B/n];mode=null;
+  }
+  status();
+};
+
+// Ball = largest blob that matches the color AND differs from the still background.
+function findBall(d,W,H){
+  const tol=+$('tol').value,mask=new Uint8Array(W*H),sum=color[0]+color[1]+color[2]+1;
+  for(let p=0,i=0;p<W*H;p++,i+=4){
+    const r=d[i],g=d[i+1],b=d[i+2],s=r+g+b+1;
+    const moved=Math.abs(r-bg[i])+Math.abs(g-bg[i+1])+Math.abs(b-bg[i+2])>45;
+    if(!moved)continue;
+    // compare hue mostly, brightness loosely, so shadows still match
+    const chroma=(Math.abs(r/s-color[0]/sum)+Math.abs(g/s-color[1]/sum)+Math.abs(b/s-color[2]/sum))*400;
+    if(chroma+Math.abs(s-sum)*0.08<tol)mask[p]=1;
+  }
+  let best=null;const stack=[];
+  for(let p=0;p<W*H;p++){
+    if(!mask[p])continue;
+    let n=0,sx=0,sy=0,x0=W,x1=0,y0=H,y1=0;mask[p]=0;stack.push(p);
+    while(stack.length){
+      const q=stack.pop(),x=q%W,y=(q/W)|0;n++;sx+=x;sy+=y;
+      x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y);
+      for(const k of [x>0?q-1:-1,x<W-1?q+1:-1,q-W,q+W])if(k>=0&&k<W*H&&mask[k]){mask[k]=0;stack.push(k)}
+    }
+    const shape=(x1-x0+1)/(y1-y0+1);
+    if(n>=12&&shape>0.4&&shape<2.5&&(!best||n>best.n))best={n,x:sx/n,y:sy/n,r:Math.max(x1-x0,y1-y0)/2+1};
+  }
+  return best;
+}
+function tick(){
+  requestAnimationFrame(tick);
+  if(!video.videoWidth||video.readyState<2)return;
+  const W=work.width,H=work.height;
+  if(video.currentTime!==lastTime){
+    lastTime=video.currentTime;
+    wctx.drawImage(video,0,0,W,H);frame=wctx.getImageData(0,0,W,H).data;
+    if(!bg||bg.length!==frame.length)bg=Float32Array.from(frame);
+    if(!video.paused){
+      ball=color?findBall(frame,W,H):null;
+      if(rim&&color&&!mode){const res=judge.step(ball,rim,video.currentTime);if(res)record(res==='make')}
+      for(let i=0;i<frame.length;i++)bg[i]+=(frame[i]-bg[i])*0.03;
+      trail.push(ball);if(trail.length>20)trail.shift();
+    }
+  }
+  const k=overlay.width/W;
+  ctx.clearRect(0,0,overlay.width,overlay.height);
+  ctx.lineWidth=2*k;
+  ctx.strokeStyle='#ff7a1a';
+  if(rim){ctx.beginPath();ctx.moveTo(rim.left*k,rim.y*k);ctx.lineTo(rim.right*k,rim.y*k);ctx.stroke()}
+  ctx.fillStyle='#ff7a1a';
+  for(const p of [...points,...trail])if(p){ctx.beginPath();ctx.arc(p.x*k,p.y*k,1.5*k,0,7);ctx.fill()}
+  if(ball){ctx.strokeStyle='#fff';ctx.beginPath();ctx.arc(ball.x*k,ball.y*k,ball.r*k,0,7);ctx.stroke()}
+}
+$('addMake').onclick=()=>record(true);
+$('addMiss').onclick=()=>record(false);
+$('undo').onclick=()=>{shots.pop();render()};
+let armed;
+$('reset').onclick=e=>{
+  const b=e.currentTarget;
+  if(armed){shots=[];render();clearTimeout(armed);armed=null;b.textContent='New session';return}
+  b.textContent='Tap again to clear';armed=setTimeout(()=>{armed=null;b.textContent='New session'},3000);
+};
+render();requestAnimationFrame(tick);
+</script>
+</body></html>
