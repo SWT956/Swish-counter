@@ -1,6 +1,4 @@
 <!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
-<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><style>body{margin:0}[hidden]{display:none!important}</style></head><body>
 <title>Swish Counter</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <style>
@@ -50,8 +48,8 @@ ol{margin:0;padding-left:20px;color:var(--dim)}
     <div id="hint">Start the camera or choose a video of your shots.</div>
   </div>
   <div class="row">
-    <button id="setRim" disabled>Set rim</button>
-    <button id="setBall" disabled>Set ball color</button>
+    <button id="setRim" disabled>Set rim by hand</button>
+    <button id="setBall" disabled>Pick ball by hand</button>
     <button id="replay" hidden>Play / pause</button>
   </div>
   <label class="slider">Color match <input type="range" id="tol" min="20" max="110" value="55"></label>
@@ -64,8 +62,9 @@ ol{margin:0;padding-left:20px;color:var(--dim)}
   <div id="history"></div>
   <ol>
     <li>Prop the phone steady, off to the side, with the whole hoop and plenty of space above it in view.</li>
-    <li>Tap <b>Set rim</b>, then tap the left edge and the right edge of the rim. The line follows the rim if the camera moves a little.</li>
-    <li>Tap <b>Set ball color</b>, then tap the ball. A white ring shows when it is being tracked.</li>
+    <li>The rim is found automatically. An orange line shows where. It follows the rim if the camera moves a little.</li>
+    <li>The ball is found automatically. A white ring shows when it is being tracked.</li>
+    <li>If either one is wrong, use the <b>by hand</b> buttons and tap it.</li>
     <li>Shoot. Fix any wrong call with Undo and the + buttons.</li>
   </ol>
 </main>
@@ -125,13 +124,13 @@ function record(made){
 const hint=t=>{$('hint').textContent=t;$('hint').hidden=!t};
 function status(){
   if(!video.videoWidth)return;
-  hint(mode==='rim'?(points.length?'Now tap the RIGHT edge of the rim.':'Tap the LEFT edge of the rim.'):mode==='ball'?'Tap the middle of the ball.':!rim?'Tap “Set rim”.':!color?'Tap “Set ball color”.':'');
+  hint(mode==='rim'?(points.length?'Now tap the RIGHT edge of the rim.':'Tap the LEFT edge of the rim.'):mode==='ball'?'Tap the middle of the ball.':!rim?'Looking for the rim… Point at the hoop, or tap “Set rim by hand”.':'');
 }
 function stopSource(){
   if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}
   video.pause();video.srcObject=null;video.removeAttribute('src');video.load();
   if(fileUrl){URL.revokeObjectURL(fileUrl);fileUrl=null}
-  rim=null;follower=null;rimLost=false;ball=null;bg=null;frame=null;mode=null;points=[];trail=[];judge.reset();lastTime=-1;
+  rim=null;follower=null;rimLost=false;guess=null;seen=0;color=null;ball=null;bg=null;frame=null;mode=null;points=[];trail=[];judge.reset();lastTime=-1;
   ['setRim','setBall','flip'].forEach(i=>$(i).disabled=true);$('replay').hidden=true;
 }
 async function startCamera(){
@@ -174,9 +173,8 @@ overlay.onclick=e=>{
     if(points.length===2){
       const [a,b]=points;
       if(Math.abs(a.x-b.x)<6){points=[];hint('Those taps were too close. Tap the LEFT edge of the rim again.');return}
-      rim={left:Math.min(a.x,b.x),right:Math.max(a.x,b.x),y:(a.y+b.y)/2};mode=null;points=[];judge.reset();
-      follower=createFollower(frame,work.width,work.height,rim);anchor={x:(rim.left+rim.right)/2,y:rim.y};rimLost=false;
-      if(!follower.usable)follower=null;
+      mode=null;points=[];
+      lockRim({left:Math.min(a.x,b.x),right:Math.max(a.x,b.x),y:(a.y+b.y)/2});
     }
   }else{
     let R=0,G=0,B=0,n=0;
@@ -237,6 +235,50 @@ function createFollower(frame,W,H,rim){
   }
   return {update,usable};
 }
+// Hue 0-360, saturation 0-1, brightness 0-255.
+function hsv(r,g,b){
+  const v=Math.max(r,g,b),d=v-Math.min(r,g,b);
+  let h=0;if(d)h=v===r?((g-b)/d+6)%6:v===g?(b-r)/d+2:(r-g)/d+4;
+  return [h*60,v?d/v:0,v];
+}
+// Connected groups of marked pixels.
+function blobs(mask,W,H){
+  const out=[],stack=[];
+  for(let p=0;p<W*H;p++){
+    if(!mask[p])continue;
+    let n=0,sx=0,sy=0,x0=W,x1=0,y0=H,y1=0;mask[p]=0;stack.push(p);
+    while(stack.length){
+      const q=stack.pop(),x=q%W,y=(q/W)|0;n++;sx+=x;sy+=y;
+      x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y);
+      for(let dy=-1;dy<=1;dy++)for(let dx=-2;dx<=2;dx++){
+        const nx=x+dx,ny=y+dy,k=ny*W+nx;
+        if(nx>=0&&nx<W&&ny>=0&&ny<H&&mask[k]){mask[k]=0;stack.push(k)}
+      }
+    }
+    out.push({n,x:sx/n,y:sy/n,x0,x1,y0,y1,w:x1-x0+1,h:y1-y0+1});
+  }
+  return out;
+}
+// Rim = a wide, flat, red-orange shape in the upper part of the picture, ideally with a pale net under it.
+function findRim(d,W,H){
+  const mask=new Uint8Array(W*H);
+  for(let p=0,i=0;p<W*H;p++,i+=4){
+    const [h,s,v]=hsv(d[i],d[i+1],d[i+2]);
+    if((h<28||h>345)&&s>0.55&&v>80)mask[p]=1;
+  }
+  let best=null;
+  for(const c of blobs(mask,W,H)){
+    if(c.w<14||c.w>W*0.5||c.w/c.h<2.2||c.y>H*0.7||c.n<c.w*0.8)continue;
+    let pale=0,all=0;
+    for(let y=c.y1+2;y<Math.min(H,c.y1+c.w*0.5);y++)for(let x=c.x0;x<=c.x1;x++){
+      const i=(y*W+x)*4,[,s,v]=hsv(d[i],d[i+1],d[i+2]);all++;if(s<0.25&&v>150)pale++;
+    }
+    const score=c.w*(1+3*Math.min(0.4,all?pale/all:0));
+    if(!best||score>best.score)best={score,left:c.x0,right:c.x1+1,y:c.y};
+  }
+  return best&&{left:best.left,right:best.right,y:best.y};
+}
+
 // Slide the still-background picture along with the camera.
 function shiftBg(bg,f,W,H,dx,dy){
   const out=new Float32Array(bg.length);
@@ -248,30 +290,44 @@ function shiftBg(bg,f,W,H,dx,dy){
   return out;
 }
 
-// Ball = largest blob that matches the color AND differs from the still background.
+// Ball = a round moving blob. Uses basketball colors, or the color you tapped.
 function findBall(d,W,H){
-  const tol=+$('tol').value,mask=new Uint8Array(W*H),sum=color[0]+color[1]+color[2]+1;
+  const tol=+$('tol').value,mask=new Uint8Array(W*H),sum=color?color[0]+color[1]+color[2]+1:0;
+  const minSat=0.45-(tol-55)/300;
   for(let p=0,i=0;p<W*H;p++,i+=4){
-    const r=d[i],g=d[i+1],b=d[i+2],s=r+g+b+1;
-    const moved=Math.abs(r-bg[i])+Math.abs(g-bg[i+1])+Math.abs(b-bg[i+2])>45;
-    if(!moved)continue;
-    // compare hue mostly, brightness loosely, so shadows still match
-    const chroma=(Math.abs(r/s-color[0]/sum)+Math.abs(g/s-color[1]/sum)+Math.abs(b/s-color[2]/sum))*400;
-    if(chroma+Math.abs(s-sum)*0.08<tol)mask[p]=1;
-  }
-  let best=null;const stack=[];
-  for(let p=0;p<W*H;p++){
-    if(!mask[p])continue;
-    let n=0,sx=0,sy=0,x0=W,x1=0,y0=H,y1=0;mask[p]=0;stack.push(p);
-    while(stack.length){
-      const q=stack.pop(),x=q%W,y=(q/W)|0;n++;sx+=x;sy+=y;
-      x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y);
-      for(const k of [x>0?q-1:-1,x<W-1?q+1:-1,q-W,q+W])if(k>=0&&k<W*H&&mask[k]){mask[k]=0;stack.push(k)}
+    const r=d[i],g=d[i+1],b=d[i+2];
+    if(Math.abs(r-bg[i])+Math.abs(g-bg[i+1])+Math.abs(b-bg[i+2])<=45)continue;
+    if(color){
+      const t=r+g+b+1;
+      const chroma=(Math.abs(r/t-color[0]/sum)+Math.abs(g/t-color[1]/sum)+Math.abs(b/t-color[2]/sum))*400;
+      if(chroma+Math.abs(t-sum)*0.08<tol)mask[p]=1;
+    }else{
+      const [h,s,v]=hsv(r,g,b);
+      if(h>=5&&h<=35&&s>minSat&&v>60)mask[p]=1;
     }
-    const shape=(x1-x0+1)/(y1-y0+1);
-    if(n>=12&&shape>0.4&&shape<2.5&&(!best||n>best.n))best={n,x:sx/n,y:sy/n,r:Math.max(x1-x0,y1-y0)/2+1};
+  }
+  let best=null,top=0;
+  for(const c of blobs(mask,W,H)){
+    const shape=c.w/c.h,fill=c.n/(c.w*c.h);
+    if(c.n<12||shape<0.55||shape>1.8||fill<(color?0.35:0.55))continue;
+    const near=ball&&Math.hypot(c.x-ball.x,c.y-ball.y)<40?2:1,score=c.n*fill*near;
+    if(score>top){top=score;best={n:c.n,x:c.x,y:c.y,r:Math.max(c.w,c.h)/2+1}}
   }
   return best;
+}
+function lockRim(found){
+  rim=found;judge.reset();rimLost=false;anchor={x:(rim.left+rim.right)/2,y:rim.y};
+  follower=createFollower(frame,work.width,work.height,rim);
+  if(!follower.usable)follower=null;
+  status();
+}
+// Wait until the same rim shows up several frames in a row before using it.
+let guess=null,seen=0;
+function autoRim(){
+  const c=findRim(frame,work.width,work.height);
+  const same=c&&guess&&Math.abs(c.left-guess.left)<6&&Math.abs(c.right-guess.right)<6&&Math.abs(c.y-guess.y)<6;
+  seen=c?(same?seen+1:1):0;guess=c;
+  if(c&&(seen>=12||(!stream&&video.paused))){seen=0;guess=null;lockRim(c)}
 }
 function tick(){
   requestAnimationFrame(tick);
@@ -281,15 +337,16 @@ function tick(){
     lastTime=video.currentTime;
     wctx.drawImage(video,0,0,W,H);frame=wctx.getImageData(0,0,W,H).data;
     if(!bg||bg.length!==frame.length)bg=Float32Array.from(frame);
+    if(!rim&&mode!=='rim')autoRim();
     if(!video.paused){
       if(follower&&!mode){
         const res=follower.update(frame,W,H,video.currentTime);rim=res.rim;
         const dx=Math.round((rim.left+rim.right)/2-anchor.x),dy=Math.round(rim.y-anchor.y);
         if(!res.lost&&(dx||dy)){bg=shiftBg(bg,frame,W,H,dx,dy);anchor.x+=dx;anchor.y+=dy;trail=trail.map(p=>p&&{...p,x:p.x+dx,y:p.y+dy})}
-        if(res.lost!==rimLost){rimLost=res.lost;judge.reset();if(rimLost)hint('Rim lost. Point the camera back at the hoop, or tap “Set rim”.');else status()}
+        if(res.lost!==rimLost){rimLost=res.lost;judge.reset();if(rimLost)hint('Rim lost. Point the camera back at the hoop, or tap “Set rim by hand”.');else status()}
       }
-      ball=color?findBall(frame,W,H):null;
-      if(rim&&color&&!mode&&!rimLost){
+      ball=findBall(frame,W,H);
+      if(rim&&!mode&&!rimLost){
         // judge in rim-relative positions, so camera movement cancels out
         const mx=(rim.left+rim.right)/2,half=(rim.right-rim.left)/2;
         const res=judge.step(ball&&{x:ball.x-mx,y:ball.y-rim.y},{left:-half,right:half,y:0},video.currentTime);
@@ -319,6 +376,5 @@ $('reset').onclick=e=>{
 };
 render();requestAnimationFrame(tick);
 </script>
-</body></html>
 
 </body></html>
